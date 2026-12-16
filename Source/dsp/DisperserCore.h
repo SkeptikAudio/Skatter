@@ -3,11 +3,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Free and open source: see LICENSE for the full terms (no warranty).
 
-// DisperserCore.h  --  Skeptik Audio (working title: Skatter)
+// DisperserCore.h
 //
 // Clean-room all-pass "phase disperser" core. Header-only, no JUCE dependency,
-// so it can be unit-tested outside the plugin and dropped into a JUCE
-// AudioProcessor later.
+// so it can be unit-tested outside the plugin.
 //
 // Written from first principles / published maths only:
 //   * 2nd-order all-pass via a topology-preserving-transform (TPT) state
@@ -17,15 +16,11 @@
 //   * Group delay of an analog 2nd-order all-pass and its bilinear mapping.
 // No code from any third-party plugin or GPL/AGPL project is used.
 //
-// Tilt and Stretch (the user's own additions, not in Disperser) give every
+// N sections (Amount) share one cutoff (Frequency) and one Q (Pinch). Tilt and
+// Stretch are Skatter's own additions: they give every
 // stage its own cutoff and repeat the set up to 4x in series; the layout
-// maths lives in StageLayout.h.
-//
-// STATUS: base structure (N 2nd-order sections at one cutoff, Amount =
-// number of sections, Pinch = Q) follows Kilohearts' public documentation and
-// community measurements. The exact parameter LAW (Amount -> N, Pinch -> Q,
-// range ends) is NOT public: see the calibration hooks marked CALIBRATE and
-// use disperser_ir_analyzer.py on a trial copy to fill them in.
+// maths lives in StageLayout.h. The knob-to-value laws live in
+// PluginProcessor.h.
 
 #pragma once
 #include <algorithm>
@@ -94,13 +89,7 @@ class DisperserCore
 public:
     static constexpr int MaxChain = 4 * MaxStages;
 
-    // CALIBRATE: measured ranges of the reference effect go here.
-    struct Ranges
-    {
-        double minCutoffHz = 20.0, maxCutoffHz = 20000.0;
-        double minQ        = 0.5;       // community report: lowest Pinch reads 0.5
-        double maxQ        = 10.0;      // UNKNOWN - measure
-    };
+    static constexpr double kMinCutoffHz = 20.0, kMaxCutoffHz = 20000.0;
 
     void prepare (double sampleRate, double smoothingMs = 20.0)
     {
@@ -130,7 +119,7 @@ public:
     void setTargets (double cutoffHz, double q, double amountStages, double tiltPct = 0.0, double stretchPct = 0.0) noexcept
     {
         tgtLogQ = std::log (std::clamp (q, 0.2, 50.0));
-        const double f0 = std::clamp (cutoffHz, ranges.minCutoffHz, ranges.maxCutoffHz);
+        const double f0 = std::clamp (cutoffHz, kMinCutoffHz, kMaxCutoffHz);
         const int n = int (std::lround (std::clamp (amountStages, 0.0, double (MaxStages))));
         if (n == lastN && f0 == lastF0 && tiltPct == lastTilt && stretchPct == lastStretch)
             return;
@@ -139,14 +128,7 @@ public:
         std::array<double, MaxChain> chain {};
         tgtActive = layout::chainFrequencies<MaxStages, MaxChain> (n, f0, tiltPct, stretchPct, chain);
         for (int j = 0; j < MaxChain; ++j)
-            tgtLogF[(size_t) j] = std::log (std::clamp (chain[(size_t) j], ranges.minCutoffHz, ranges.maxCutoffHz));
-    }
-
-    // Normalised 0..1 helpers (mockup knob -> DSP). CALIBRATE both laws.
-    static double amountFromNorm (double n) noexcept { return std::clamp (n, 0.0, 1.0) * MaxStages; }
-    double qFromNorm (double n) const noexcept
-    {
-        return ranges.minQ * std::pow (ranges.maxQ / ranges.minQ, std::clamp (n, 0.0, 1.0));
+            tgtLogF[(size_t) j] = std::log (std::clamp (chain[(size_t) j], kMinCutoffHz, kMaxCutoffHz));
     }
 
     // In-place. channels[c][i]. Same coefficients on every channel.
@@ -202,7 +184,6 @@ public:
         return tau;
     }
 
-    Ranges ranges;
 
 private:
     // Per-stage cutoffs (log Hz) and the shared Q glide toward their targets
