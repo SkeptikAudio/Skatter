@@ -247,7 +247,27 @@ int main()
    #if defined (_WIN32)
     {
         const auto probePath = juce::SystemStats::getEnvironmentVariable ("SKATTER_TEXT_PROBE", {});
+        // Without a graphics card (e.g. GitHub's build machines) WebView2 draws in
+        // software and gives text over a canvas grey anti-aliasing. Nothing in the
+        // page can change that, so the sharpness check only means something with a GPU.
+        juce::String renderer;
         if (probePath.isNotEmpty())
+        {
+            editor->evaluateScriptForTest (
+                "(function(){try{var g=document.createElement('canvas').getContext('webgl');if(!g)return 'none';"
+                "var e=g.getExtension('WEBGL_debug_renderer_info');return String(g.getParameter(e?e.UNMASKED_RENDERER_WEBGL:g.RENDERER));}"
+                "catch(e){return 'none';}})()",
+                [&renderer] (juce::String r) { renderer = r; });
+            const auto rStart = juce::Time::getMillisecondCounter();
+            while (renderer.isEmpty() && juce::Time::getMillisecondCounter() - rStart < 5000)
+                juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
+            std::printf ("graphics: %s\n", renderer.toRawUTF8());
+        }
+        const bool softwareOnly = renderer == "none" || renderer.containsIgnoreCase ("SwiftShader")
+                               || renderer.containsIgnoreCase ("Basic Render");
+        if (probePath.isNotEmpty() && softwareOnly)
+            std::printf ("SKIP text probe: no graphics card on this machine\n");
+        else if (probePath.isNotEmpty())
         {
             // Boxes of the text to judge, in page CSS px. First = reference (a knob
             // value: plain page text). Elements marked data-text-probe="<name>" are
