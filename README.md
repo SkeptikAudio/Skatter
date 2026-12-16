@@ -3,6 +3,8 @@
 **Free, open source phase disperser by Skeptik Audio.**
 Delays some frequencies more than others, without changing how loud they are. Use it to smear, soften or dirty up the attack of a sound, from a subtle softening to long laser-like zaps.
 
+Made by [Skeptik Audio](https://www.skeptikaudio.com), the hard-dance brand of producer Pittboy. See more on the [Skatter page](https://www.skeptikaudio.com/plugins/skatter).
+
 ![Skatter](Artwork/Skatter-hires-screenshot.png)
 
 - **Frequency** – where the effect is centred; drag the marker in the display or type a value
