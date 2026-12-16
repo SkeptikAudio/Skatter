@@ -1,0 +1,179 @@
+name: Build
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # NEEDS_WEBVIEW2 TRUE (CMakeLists.txt) requires this SDK to be present
+      # locally — on a dev machine it's installed once via NuGet/PowerShell,
+      # here we just fetch the same NuGet package directly and point JUCE's
+      # FindWebView2.cmake at it via JUCE_WEBVIEW2_PACKAGE_LOCATION.
+      - name: Download WebView2 SDK
+        shell: pwsh
+        run: |
+          $dest = "$env:RUNNER_TEMP\webview2nuget\Microsoft.Web.WebView2.1.0.3485.44"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.3485.44" -OutFile "$env:RUNNER_TEMP\webview2.nupkg"
+          Expand-Archive -Path "$env:RUNNER_TEMP\webview2.nupkg" -DestinationPath $dest -Force
+          echo "WEBVIEW2_DIR=$env:RUNNER_TEMP\webview2nuget" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Configure
+        # ${{ env.WEBVIEW2_DIR }} below is GitHub Actions expression
+        # syntax, not a skill template token — leave it exactly as-is.
+        run: cmake -B Build -DCMAKE_BUILD_TYPE=Release -DJUCE_WEBVIEW2_PACKAGE_LOCATION="${{ env.WEBVIEW2_DIR }}"
+
+      - name: Build
+        run: cmake --build Build --config Release --parallel
+
+      - name: Run DSP regression tests
+        run: ctest --test-dir Build -C Release --output-on-failure
+
+      # The AGPLv3 and third-party licences must travel with every copy of the
+      # plugin, so the download is the .vst3 plus the licence/install files.
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/Skatter | Out-Null
+          Copy-Item -Recurse Build/Skatter_artefacts/Release/VST3/Skatter.vst3 dist/Skatter/
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.txt, INSTALL.md, README.md dist/Skatter/
+
+      - name: Upload VST3
+        uses: actions/upload-artifact@v6
+        with:
+          name: Skatter-Windows-VST3
+          path: dist/Skatter/
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # Universal binary (Intel + Apple Silicon) so one build covers every
+      # tester regardless of which Mac they're on.
+      - name: Configure
+        run: cmake -B Build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="x86_64;arm64"
+
+      - name: Build
+        run: cmake --build Build --config Release --parallel
+
+      - name: Run DSP regression tests
+        run: ctest --test-dir Build -C Release --output-on-failure
+
+      # Ad-hoc signature on both bundles: Apple Silicon refuses to load
+      # unsigned code. This is not an Apple Developer ID signature, so macOS
+      # still asks the user once before running a downloaded copy.
+      - name: Sign (ad-hoc)
+        run: |
+          cd Build/Skatter_artefacts/Release
+          codesign --force --deep --sign - VST3/Skatter.vst3 AU/Skatter.component
+          codesign --verify --deep --strict VST3/Skatter.vst3 AU/Skatter.component
+          lipo -archs VST3/Skatter.vst3/Contents/MacOS/Skatter
+          vtool -show-build VST3/Skatter.vst3/Contents/MacOS/Skatter || true
+
+      # Install exactly what users get, so the checks below test the real thing.
+      - name: Install plugins for validation
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/VST3 ~/Library/Audio/Plug-Ins/Components
+          cp -R Build/Skatter_artefacts/Release/VST3/Skatter.vst3 ~/Library/Audio/Plug-Ins/VST3/
+          cp -R Build/Skatter_artefacts/Release/AU/Skatter.component ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+
+      # Apple's own Audio Unit check: the same loading path Logic and Ableton
+      # use. Codes: aufx = effect, Sktr = PLUGIN_CODE, Skat = manufacturer.
+      - name: auval
+        timeout-minutes: 10
+        run: auval -v aufx Sktr Skat
+
+      # Loads both formats, runs audio at several sample rates and block
+      # sizes, and opens the editor. If the editor test ever hangs on the
+      # screenless runner, add --skip-gui-tests.
+      - name: pluginval
+        timeout-minutes: 20
+        run: |
+          curl -sSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_macOS.zip
+          ditto -x -k pluginval.zip pluginval-app
+          PV=pluginval-app/pluginval.app/Contents/MacOS/pluginval
+          mkdir -p pluginval-logs
+          $PV --strictness-level 5 --timeout-ms 120000 --output-dir pluginval-logs --validate ~/Library/Audio/Plug-Ins/VST3/Skatter.vst3
+          $PV --strictness-level 5 --timeout-ms 120000 --output-dir pluginval-logs --validate ~/Library/Audio/Plug-Ins/Components/Skatter.component
+
+      - name: Upload pluginval logs
+        if: always()
+        # Optional logs: a GitHub storage glitch here must not block the packages.
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with:
+          name: Skatter-macOS-pluginval-logs
+          path: pluginval-logs/
+          if-no-files-found: ignore
+
+      # Two downloads from the same signed build:
+      # 1. Skatter-<ver>-macOS.pkg: the normal installer. Puts both formats in
+      #    /Library/Audio/Plug-Ins, refreshes the AU list, no Terminal needed.
+      #    Unsigned, so macOS asks once ("Open Anyway" in Privacy & Security).
+      # 2. Skatter-<ver>-macOS-VST3-AU.zip: manual install. ditto keeps file
+      #    permissions; upload-artifact's own zip drops the executable bit.
+      - name: Package
+        run: |
+          set -x  # print every command, so a failure shows exactly where
+          VERSION=$(grep -oE '^project\(Skatter VERSION [0-9.]+' CMakeLists.txt | awk '{print $3}')
+          REL=Build/Skatter_artefacts/Release
+
+          # zip
+          mkdir -p dist/Skatter
+          cp -R $REL/VST3/Skatter.vst3 $REL/AU/Skatter.component dist/Skatter/
+          cp LICENSE THIRD_PARTY_NOTICES.txt INSTALL.md README.md dist/Skatter/
+          ditto -c -k --keepParent dist/Skatter "dist/Skatter-${VERSION}-macOS-VST3-AU.zip"
+
+          # pkg
+          ROOT=pkgroot
+          mkdir -p $ROOT/Library/Audio/Plug-Ins/VST3 $ROOT/Library/Audio/Plug-Ins/Components pkgscripts
+          cp -R $REL/VST3/Skatter.vst3 $ROOT/Library/Audio/Plug-Ins/VST3/
+          cp -R $REL/AU/Skatter.component $ROOT/Library/Audio/Plug-Ins/Components/
+          printf '#!/bin/sh\n# Make macOS re-read its Audio Unit list.\nkillall -9 AudioComponentRegistrar >/dev/null 2>&1 || true\nexit 0\n' > pkgscripts/postinstall
+          chmod +x pkgscripts/postinstall
+          # Not relocatable: otherwise Installer "updates" any other Skatter
+          # copy it finds (e.g. one left in Downloads) instead of installing
+          # into the plug-in folders.
+          pkgbuild --analyze --root $ROOT components.plist
+          i=0
+          while /usr/libexec/PlistBuddy -c "Print :$i" components.plist >/dev/null 2>&1; do
+            # The key may be missing, and "Set" fails on a missing key:
+            # remove it if present, then add it fresh.
+            /usr/libexec/PlistBuddy -c "Delete :$i:BundleIsRelocatable" components.plist >/dev/null 2>&1 || true
+            /usr/libexec/PlistBuddy -c "Add :$i:BundleIsRelocatable bool false" components.plist
+            i=$((i+1))
+          done
+          plutil -p components.plist
+          pkgbuild --root $ROOT --component-plist components.plist --scripts pkgscripts \
+            --identifier com.skeptikaudio.skatter --version "$VERSION" --install-location / skatter-component.pkg
+          productbuild --synthesize --package skatter-component.pkg distribution.xml
+          sed -i '' "s#<installer-gui-script minSpecVersion=\"[0-9]*\">#&<title>Skatter ${VERSION}</title>#" distribution.xml
+          productbuild --distribution distribution.xml --package-path . "dist/Skatter-${VERSION}-macOS.pkg"
+          # Check: the inner package holds both plug-ins, and the final
+          # installer opens and contains that package. (pkgutil
+          # --payload-files only reads component packages, not the final
+          # product installer.)
+          pkgutil --payload-files skatter-component.pkg | grep -E 'Skatter\.(vst3|component)$'
+          pkgutil --expand "dist/Skatter-${VERSION}-macOS.pkg" pkgcheck
+          ls -la pkgcheck
+          test -f pkgcheck/Distribution
+
+      - name: Upload macOS installer
+        uses: actions/upload-artifact@v6
+        with:
+          name: Skatter-macOS-pkg
+          path: dist/Skatter-*-macOS.pkg
+
+      - name: Upload macOS zip
+        uses: actions/upload-artifact@v6
+        with:
+          name: Skatter-macOS-VST3-AU
+          path: dist/Skatter-*-macOS-VST3-AU.zip
