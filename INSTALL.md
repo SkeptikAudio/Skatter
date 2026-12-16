@@ -6,8 +6,9 @@ Skatter runs on:
 - **macOS 11 (Big Sur) or newer**, Intel and Apple Silicon: **VST3** and
   **AU** (Audio Unit, used by Logic Pro and GarageBand)
 
-It is distributed as a plain `.zip` file — there's no installer. This guide
-walks through placing the plugin files in the right folder.
+On Windows you copy the plugin from a `.zip` file into the right folder. On
+macOS there's an installer (`.pkg`), or a `.zip` file if you'd rather place the
+files yourself. This guide walks through each.
 
 ## Windows
 
